@@ -29,6 +29,7 @@ class AllocateCoresRequest(BaseModel):
     service_name: str = Field(description="Name of the requesting service")
     num_of_cores: int = Field(
         default=0,
+        ge=-1,
         description=("Number of dedicated cores requested. 0 keeps default policy."),
     )
 
@@ -70,7 +71,11 @@ class AllocateNumaCoresRequest(BaseModel):
     action: Literal[ActionType.ALLOCATE_NUMA_CORES]
     service_name: str = Field(description="Name of the requesting service")
     numa_node: int = Field(ge=0, description="NUMA node to allocate cores from")
-    num_of_cores: int = Field(description="Number of cores to allocate (-1 to deallocate)")
+    num_of_cores: int = Field(ge=-1, description="Number of cores to allocate (-1 to deallocate)")
+    allow_reclaim: bool = Field(
+        default=True,
+        description="Allow reclaiming other services' non-explicit CPU allocations",
+    )
 
 
 class GetMemoryInfoRequest(BaseModel):
@@ -106,8 +111,8 @@ class AllocateHugepagesRequest(BaseModel):
     @classmethod
     def validate_hugepages_requested(cls, v: int) -> int:
         """Disallow 0; allow positive values and -1 for deallocation."""
-        if v == 0:
-            raise ValueError("hugepages_requested=0 is invalid for allocate_hugepages")
+        if v == 0 or v < -1:
+            raise ValueError(f"hugepages_requested={v} is invalid for allocate_hugepages")
         return v
 
 

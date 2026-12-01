@@ -85,8 +85,8 @@ def _get_hugepages_context(
 
 def handle_allocate_cores(request: AllocateCoresRequest) -> AllocateCoresResponse:
     """Handle allocate cores action (non-NUMA)."""
-    isolated = get_isolated_cpus()
-    if not isolated:
+    isolated = _get_isolated_cpus_for(request.num_of_cores, "service-wide release")
+    if not isolated and request.num_of_cores != -1:
         raise ValueError("No CPUs available")
 
     if request.num_of_cores == -1:
@@ -150,7 +150,9 @@ def handle_allocate_cores_percent(
     The computed core count is ceiling-rounded so small positive percentages
     (e.g. 1% of 8 cores) yield at least 1 core and never fall back to num_of_cores=0.
     """
-    isolated_count = len(parse_cpu_ranges(get_isolated_cpus()))
+    isolated_count = (
+        0 if request.percent in (-1, 0) else len(parse_cpu_ranges(get_isolated_cpus()))
+    )
     num_of_cores = (
         -1 if request.percent in (-1, 0) else math.ceil(isolated_count * request.percent / 100)
     )
@@ -171,6 +173,34 @@ def handle_allocate_cores_percent(
     )
 
 
+def _get_isolated_cpus_for(num_of_cores: int, operation: str) -> str:
+    """Read isolated CPUs, tolerating inventory failures for releases (-1).
+
+    Releases are the cleanup path after topology/isolation changes and must not
+    depend on the isolated CPU inventory being readable.
+    """
+    try:
+        return get_isolated_cpus()
+    except (OSError, ValueError):
+        if num_of_cores != -1:
+            raise
+        logging.warning(f"CPU inventory unavailable during {operation}")
+        return ""
+
+
+def _numa_allocation_error(request: AllocateNumaCoresRequest, rejected_cores: str) -> str:
+    """Build an error message for a failed NUMA allocation."""
+    if request.allow_reclaim:
+        reason = "Unavailable cores are explicitly allocated to other services"
+    else:
+        reason = "allow_reclaim=false excludes cores allocated to other services"
+    rejected = f" (rejected: {rejected_cores})" if rejected_cores else ""
+    return (
+        f"Failed to allocate {request.num_of_cores} cores from NUMA node "
+        f"{request.numa_node}. {reason}{rejected}."
+    )
+
+
 def handle_allocate_numa_cores(
     request: AllocateNumaCoresRequest,
 ) -> AllocateNumaCoresResponse:
@@ -182,7 +212,7 @@ def handle_allocate_numa_cores(
     if request.num_of_cores == 0:
         raise ValueError("num_of_cores=0 is invalid for allocate_numa_cores")
 
-    isolated = get_isolated_cpus()
+    isolated = _get_isolated_cpus_for(request.num_of_cores, "NUMA node release")
     stats = allocations_db.get_system_stats(isolated)
     numa_cpus = get_numa_node_cpus()
 
@@ -219,15 +249,15 @@ def handle_allocate_numa_cores(
             f"but {request.num_of_cores} were requested"
         )
 
-    allocated_cores, _ = allocations_db.allocate_numa_cores(
-        request.service_name, request.numa_node, request.num_of_cores
+    allocated_cores, rejected_cores = allocations_db.allocate_numa_cores(
+        request.service_name,
+        request.numa_node,
+        request.num_of_cores,
+        allow_reclaim=request.allow_reclaim,
     )
 
     if not allocated_cores:
-        raise ValueError(
-            f"Failed to allocate cores from NUMA node {request.numa_node}. "
-            f"All requested cores may be explicitly allocated to other services."
-        )
+        raise ValueError(_numa_allocation_error(request, rejected_cores))
 
     updated_stats = allocations_db.get_system_stats(isolated)
 
@@ -332,16 +362,6 @@ def handle_list_allocations(request: ListAllocationsRequest) -> ListAllocationsR
         ListAllocationsResponse with detailed allocation information
     """
     isolated = get_isolated_cpus()
-    if not isolated:
-        # Return empty response when no isolated CPUs are available
-        return ListAllocationsResponse(
-            total_allocations=0,
-            total_allocated_cpus=0,
-            total_available_cpus=0,
-            remaining_available_cpus=0,
-            allocations=[],
-        )
-
     # Get system statistics
     stats = allocations_db.get_system_stats(isolated)
 
