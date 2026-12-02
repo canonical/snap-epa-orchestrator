@@ -87,6 +87,9 @@ def test_wire_discovery_and_grouped_claims(bergamo):
     """Report placement, eligible/free L3 groups and claim membership on all count paths."""
     initial = api(bergamo)
     assert "l3-placement" in initial["supported_cpu_features"]
+    # Callers must check for this before relying on allocate_numa_cores'
+    # allow_reclaim=False against a daemon that might not support it yet.
+    assert "reclaim-control" in initial["supported_cpu_features"]
     assert "l3_topology" not in initial
     assert len(api(bergamo, include_l3_topology=True)["l3_topology"]) == 4
 
@@ -235,6 +238,67 @@ def test_numa_minimizes_reclamation_across_fitting_groups(topology, placement):
     assert result["cores_allocated"] == "4,6-7"
     assert allocations_db.get_allocation("first") == "0-3"
     assert allocations_db.get_allocation("second") == "5"
+
+
+def test_single_l3_shrink_keeps_legacy_claim_in_one_group(topology):
+    """A reclaimable claim spanning groups can still shrink into one without release.
+
+    Regression for passing PreemptionPolicy.NON_PREEMPTIVE unconditionally into
+    _select_l3_cpus from allocate_numa_cores: that forced every claim, including
+    an ordinary legacy one, to be treated as fully retained and to reject any
+    claim spanning multiple L3 groups even when the requested count fits in a
+    single already-owned group.
+    """
+    pools = topology([set(range(4)), set(range(4, 8))])
+    store_claim("osd", "0-4", PreemptionPolicy.LEGACY)
+    result = api(pools, "allocate_numa_cores", numa_node=0, num_of_cores=2, placement="single_l3")
+    assert "error" not in result
+    assert result["cores_allocated"] == "0-1"
+    assert allocations_db.get_allocation("osd") == "0-1"
+
+
+def test_fewest_l3_grows_into_free_group_before_reclaiming_neighbor(topology):
+    """Growing a reclaimable claim must prefer an unclaimed group over a neighbor.
+
+    Regression for the same unconditional NON_PREEMPTIVE argument: it made
+    allocate_numa_cores treat the growing claim's own CPUs as retained even
+    for a legacy (reclaimable) owner, which made the "room" branch of
+    _select_fewest_l3 reclaim a neighbor's CPU from the current group instead
+    of using an entirely free group, potentially displacing a running VM.
+    """
+    pools = topology([set(range(4)), set(range(4, 8))])
+    store_claim("ovs", "0-1", PreemptionPolicy.LEGACY)
+    store_claim("nova", "2-3", PreemptionPolicy.LEGACY)
+    result = api(
+        pools,
+        "allocate_numa_cores",
+        name="ovs",
+        numa_node=0,
+        num_of_cores=3,
+        placement="fewest_l3",
+    )
+    assert "error" not in result
+    assert result["cores_allocated"] == "4-6"
+    assert allocations_db.get_allocation("nova") == "2-3"
+
+
+@pytest.mark.parametrize("placement", ["single_l3", "fewest_l3"])
+def test_legacy_same_count_rerun_keeps_existing_identities(topology, placement):
+    """A same-count rerun under the default legacy policy must not repack.
+
+    Regression: with L3 topology, a legacy claim (the default policy, used
+    with the default allow_reclaim=True) was not retained at all, so a
+    same-count rerun recomputed a fresh placement every time. Freeing a
+    lower-numbered group between requests silently moved this service's CPU
+    identities, which is exactly what DPDK pmd/lcore masks must not do.
+    """
+    pools = topology([set(range(4)), set(range(4, 8))])
+    store_claim("first", "0-3", PreemptionPolicy.LEGACY)
+    initial = api(pools, "allocate_numa_cores", numa_node=0, num_of_cores=2, placement=placement)
+    assert initial["cores_allocated"] == "4-5"
+    allocations_db.remove_allocation("first", pool=CpuPoolName.GENERAL)
+    rerun = api(pools, "allocate_numa_cores", numa_node=0, num_of_cores=2, placement=placement)
+    assert rerun["cores_allocated"] == initial["cores_allocated"] == "4-5"
 
 
 @pytest.mark.parametrize(

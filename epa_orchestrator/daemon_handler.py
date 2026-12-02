@@ -98,9 +98,19 @@ def get_cpu_pool_provider() -> CpuPools:
 
 
 def validate_startup_pool(pools: CpuPools) -> None:
-    """Log pool/claim conflicts but keep introspection and releases available."""
+    """Log pool/claim conflicts but keep introspection and releases available.
+
+    A non-corruption state read failure is deferred to the first request, matching
+    AllocationsDB's startup handling; state corruption still aborts startup.
+    """
     for pool in CpuPoolName:
-        claimed = allocations_db.get_claimed_cpus(pool)
+        try:
+            claimed = allocations_db.get_claimed_cpus(pool)
+        except StateCorruptionError:
+            raise
+        except Exception as exc:
+            logging.error("Failed to read %s pool claims at startup: %s", pool.value, exc)
+            continue
         if pool == CpuPoolName.GENERAL and pools.general is None and not claimed:
             continue
         try:
@@ -279,6 +289,20 @@ def _allocate_cores_percent(
     )
 
 
+def _numa_allocation_error(request: AllocateNumaCoresRequest, rejected_cores: str) -> str:
+    """Build an error message for a failed NUMA allocation."""
+    prefix = f"Failed to allocate {request.num_of_cores} cores from NUMA node {request.numa_node}."
+    if not request.allow_reclaim:
+        rejected = f" (rejected: {rejected_cores})" if rejected_cores else ""
+        return (
+            f"{prefix} allow_reclaim=false excludes cores allocated to other services{rejected}."
+        )
+    return (
+        f"{prefix} CPUs {rejected_cores} are held by other services through "
+        f"an explicit NUMA or non-preemptive claim."
+    )
+
+
 def handle_allocate_numa_cores(
     request: AllocateNumaCoresRequest,
     pool_provider: Optional[CpuPools] = None,
@@ -358,14 +382,11 @@ def _allocate_numa_cores(
             if placement and placement != CpuPlacement.LEGACY and topology
             else None
         ),
+        allow_reclaim=request.allow_reclaim,
     )
 
     if not allocated_cores:
-        raise ValueError(
-            f"Failed to allocate {request.num_of_cores} cores from NUMA node "
-            f"{request.numa_node}. CPUs {unavailable} are held by other services through "
-            f"an explicit NUMA or non-preemptive claim."
-        )
+        raise ValueError(_numa_allocation_error(request, unavailable))
 
     updated_stats = db.get_system_stats(eligible)
 

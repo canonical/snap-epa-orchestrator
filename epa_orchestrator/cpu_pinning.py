@@ -27,6 +27,7 @@ def get_isolated_cpus() -> str:
     except OSError as exc:
         raise ValueError(f"Failed to read isolated CPUs from {ISOLATED_CPUS_PATH}: {exc}") from exc
     if value:
+        parse_cpu_ranges(value)
         logging.info(f"Found isolated CPUs: {value}")
     else:
         logging.info("No Isolated CPUs configured")
