@@ -279,6 +279,20 @@ def _allocate_cores_percent(
     )
 
 
+def _numa_allocation_error(request: AllocateNumaCoresRequest, rejected_cores: str) -> str:
+    """Build an error message for a failed NUMA allocation."""
+    prefix = f"Failed to allocate {request.num_of_cores} cores from NUMA node {request.numa_node}."
+    if not request.allow_reclaim:
+        rejected = f" (rejected: {rejected_cores})" if rejected_cores else ""
+        return (
+            f"{prefix} allow_reclaim=false excludes cores allocated to other services{rejected}."
+        )
+    return (
+        f"{prefix} CPUs {rejected_cores} are held by other services through "
+        f"an explicit NUMA or non-preemptive claim."
+    )
+
+
 def handle_allocate_numa_cores(
     request: AllocateNumaCoresRequest,
     pool_provider: Optional[CpuPools] = None,
@@ -358,14 +372,11 @@ def _allocate_numa_cores(
             if placement and placement != CpuPlacement.LEGACY and topology
             else None
         ),
+        allow_reclaim=request.allow_reclaim,
     )
 
     if not allocated_cores:
-        raise ValueError(
-            f"Failed to allocate {request.num_of_cores} cores from NUMA node "
-            f"{request.numa_node}. CPUs {unavailable} are held by other services through "
-            f"an explicit NUMA or non-preemptive claim."
-        )
+        raise ValueError(_numa_allocation_error(request, unavailable))
 
     updated_stats = db.get_system_stats(eligible)
 

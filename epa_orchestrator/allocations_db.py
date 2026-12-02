@@ -85,9 +85,15 @@ class AllocationsDB:
 
         try:
             result = self._state_store.transaction_section("allocations_db", update)
-        except Exception:
+        except Exception as error:
+            logging.error(f"Failed to persist allocations state: {error}")
             # A failed rename durability check may already have installed new claims.
-            self._load_from_store()
+            try:
+                self._load_from_store()
+            except Exception as reload_error:
+                logging.error(
+                    f"Failed to reload allocations state after write failure: {reload_error}"
+                )
             raise
         self._load_snapshot(candidate._snapshot())
         return result
@@ -466,8 +472,8 @@ class AllocationsDB:
                     f"Existing L3 group can hold only {len(current[0])} eligible CPUs "
                     f"for this claim, but {count} were requested",
                 )
-            return retained | self._select_numa_cpus_smt_aware(
-                current[0] - retained, count - len(retained)
+            return retained | self._select_with_reclamation(
+                current[0] - retained, own, count - len(retained)
             )
 
         group = choose_group(groups, count, own | (set().union(*groups) - self._allocated_cpus))
@@ -501,7 +507,7 @@ class AllocationsDB:
         room = set().union(*current) - retained
         needed = count - len(retained)
         if needed <= len(room):
-            return retained | self._select_numa_cpus_smt_aware(room, needed)
+            return retained | self._select_with_reclamation(room, own, needed)
         selected = retained | room
         # Only a request scoped to one NUMA node can see another claim's reclaimable CPUs.
         numa_without_reclamation = (
@@ -560,8 +566,9 @@ class AllocationsDB:
         eligible_cpus: AbstractSet[int],
         preemption_policy: Optional[PreemptionPolicy] = None,
         pool: CpuPoolName = CpuPoolName.ISOLATED,
+        allow_reclaim: bool = True,
     ) -> Tuple[Set[int], Set[int]]:
-        """Exclude foreign claims according to both requester and owner policy."""
+        """Exclude foreign claims according to requester/owner policy and allow_reclaim."""
         policy = self._effective_policy(service_name, preemption_policy)
         numa_cpus = get_cpus_in_numa_node(numa_node, to_ranges(sorted(eligible_cpus)))
         unavailable: set[int] = set()
@@ -571,6 +578,7 @@ class AllocationsDB:
             if (
                 self._service_pool(owner) != pool
                 or policy == PreemptionPolicy.NON_PREEMPTIVE
+                or not allow_reclaim
                 or self._effective_policy(owner) == PreemptionPolicy.NON_PREEMPTIVE
             ):
                 unavailable.update(self._get_service_allocation_set(owner))
@@ -650,6 +658,7 @@ class AllocationsDB:
         eligible_cpus: AbstractSet[int],
         check_online: Callable[[AbstractSet[int]], None],
         placement: Optional[tuple[CpuPlacement, L3Topology]] = None,
+        allow_reclaim: bool = True,
     ) -> Tuple[str, str]:
         """Select exactly the requested node capacity, or release that owner's node claims."""
         self.ensure_service_pool(service_name, pool)
@@ -664,18 +673,19 @@ class AllocationsDB:
         policy = self._effective_policy(service_name, preemption_policy)
         self._check_offline_claims(service_name, eligible_cpus)
         candidates, rejected = self._get_allocatable_numa_cpus(
-            service_name, numa_node, eligible_cpus, policy, pool
+            service_name, numa_node, eligible_cpus, policy, pool, allow_reclaim
         )
         strict = placement is not None and placement[0] == CpuPlacement.SINGLE_L3
         if len(candidates) < num_of_cores and not strict:
             return "", to_ranges(sorted(rejected))
         if placement is not None:
             own = self._get_service_allocation_set(service_name) & candidates
-            selected = self._select_l3_cpus(placement, candidates, own, num_of_cores, policy)
-        elif policy == PreemptionPolicy.NON_PREEMPTIVE:
-            selected = self._select_stable(service_name, candidates, num_of_cores)
+            selected = self._select_l3_cpus(
+                placement, candidates, own, num_of_cores, PreemptionPolicy.NON_PREEMPTIVE
+            )
         else:
-            selected = self._select_numa_cpus_smt_aware(candidates, num_of_cores)
+            # Keep eligible CPUs already held by the service stable across reruns.
+            selected = self._select_stable(service_name, candidates, num_of_cores)
         self._validate_selection(selected, candidates, num_of_cores)
         self._apply_numa_explicit_allocation(
             service_name,
