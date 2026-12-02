@@ -25,14 +25,22 @@ def _persist() -> None:
         _store.update_section("hugepages_db", {"allocations": snapshot})
     except Exception as e:
         logging.error(f"Failed to persist hugepages state: {e}")
+        # A failed directory fsync can happen after replace: reload the actual
+        # stored state rather than assuming the old snapshot is still durable.
+        _reload_after_failure()
+        raise
+
+
+def _reload_after_failure() -> None:
+    """Reload stored state after a failed write without masking the write error."""
+    try:
+        _load_from_store()
+    except Exception as e:
+        logging.error(f"Failed to reload hugepages state after write failure: {e}")
 
 
 def _load_from_store() -> None:
-    try:
-        data = _store.read_section("hugepages_db")
-    except Exception as e:
-        logging.error(f"Failed to read hugepages state: {e}")
-        data = {}
+    data = _store.read_section("hugepages_db")
 
     raw = data.get("allocations")
     if isinstance(raw, dict):
@@ -53,10 +61,16 @@ def _load_from_store() -> None:
                 restored[str(svc)] = valid_entries
         _allocations.clear()
         _allocations.update(restored)
+    else:
+        _allocations.clear()
 
 
-# Load persisted state at import time
-_load_from_store()
+# Load persisted state at import time. A read failure must not prevent the
+# daemon from starting; every accessor reloads state and reports the error.
+try:
+    _load_from_store()
+except Exception as e:
+    logging.error(f"Failed to read hugepages state at startup: {e}")
 
 
 def upsert_allocation(service_name: str, node_id: int, size_kb: int, count: int) -> None:
@@ -64,6 +78,7 @@ def upsert_allocation(service_name: str, node_id: int, size_kb: int, count: int)
 
     If a prior record exists for the same key, remove it before adding the new one.
     """
+    _load_from_store()
     if service_name not in _allocations:
         _allocations[service_name] = []
     before = len(_allocations[service_name])
@@ -86,6 +101,7 @@ def upsert_allocation(service_name: str, node_id: int, size_kb: int, count: int)
 
 def list_allocations() -> Dict[str, List[Dict[str, int]]]:
     """Return all hugepage allocation records by service."""
+    _load_from_store()
     result: Dict[str, List[Dict[str, int]]] = {}
     for service, entries in _allocations.items():
         validated = ServiceHugepageAllocations(
@@ -101,6 +117,7 @@ def list_allocations() -> Dict[str, List[Dict[str, int]]]:
 
 def list_allocations_for_node(node_id: int) -> List[Dict[str, Union[str, int]]]:
     """Return flattened list of allocations for a specific node."""
+    _load_from_store()
     results: List[Dict[str, Union[str, int]]] = []
     for service, entries in _allocations.items():
         for entry in entries:
@@ -122,6 +139,7 @@ def list_allocations_for_node(node_id: int) -> List[Dict[str, Union[str, int]]]:
 
 def get_allocation(service_name: str) -> Optional[List[Dict[str, int]]]:
     """Get the allocated hugepages for a specific service."""
+    _load_from_store()
     return _allocations.get(service_name)
 
 
@@ -137,6 +155,7 @@ def remove_allocation_for_key(service_name: str, node_id: int, size_kb: int) -> 
 
     Returns True if at least one matching record was removed, False otherwise.
     """
+    _load_from_store()
     if service_name not in _allocations:
         return False
     original_len = len(_allocations[service_name])

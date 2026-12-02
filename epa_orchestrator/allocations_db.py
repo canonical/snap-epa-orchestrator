@@ -57,6 +57,13 @@ class AllocationsDB:
             self._state_store.update_section("allocations_db", self._snapshot())
         except Exception as e:
             logging.error(f"Failed to persist allocations state: {e}")
+            try:
+                self._load_from_store()
+            except Exception as reload_error:
+                logging.error(
+                    f"Failed to reload allocations state after write failure: {reload_error}"
+                )
+            raise
 
     def _load_from_store(self) -> None:
 
@@ -193,7 +200,11 @@ class AllocationsDB:
         self._persist()
 
     def _get_allocatable_numa_cpus(
-        self, service_name: str, numa_node: int, isolated_cpus_str: str
+        self,
+        service_name: str,
+        numa_node: int,
+        isolated_cpus_str: str,
+        allow_reclaim: bool = True,
     ) -> Tuple[Set[int], Set[int]]:
         """Get allocatable and rejected CPUs for NUMA allocation.
 
@@ -201,6 +212,7 @@ class AllocationsDB:
             service_name: Name of the service requesting cores
             numa_node: NUMA node to allocate cores from
             isolated_cpus_str: String of isolated CPUs
+            allow_reclaim: Whether other non-explicit allocations may be reclaimed
 
         Returns:
             Tuple of (allocatable_cpus, rejected_cpus)
@@ -225,6 +237,10 @@ class AllocationsDB:
             else:
                 allocatable_cpus.add(cpu)
 
+        if not allow_reclaim:
+            other_cpus = self._allocated_cpus - self._get_service_allocation_set(service_name)
+            rejected_cpus |= allocatable_cpus & other_cpus
+            allocatable_cpus -= other_cpus
         return allocatable_cpus, rejected_cpus
 
     def _get_service_allocation_set(self, service_name: str) -> set[int]:
@@ -272,7 +288,11 @@ class AllocationsDB:
         self._explicitly_allocated_cpus.update(new_cores_in_node)
 
     def allocate_numa_cores(
-        self, service_name: str, numa_node: int, num_of_cores: int
+        self,
+        service_name: str,
+        numa_node: int,
+        num_of_cores: int,
+        allow_reclaim: bool = True,
     ) -> Tuple[str, str]:
         """Allocate or deallocate cores from a NUMA node.
 
@@ -281,7 +301,6 @@ class AllocationsDB:
         - num_of_cores == 0: invalid; returns no-op ("", "")
         """
         self._load_from_store()
-        isolated_cpus = get_isolated_cpus()
 
         if num_of_cores == 0:
             return "", ""
@@ -298,14 +317,17 @@ class AllocationsDB:
             self._persist()
             return "", ""
 
+        isolated_cpus = get_isolated_cpus()
         allocatable_cpus, rejected_cpus = self._get_allocatable_numa_cpus(
-            service_name, numa_node, isolated_cpus
+            service_name, numa_node, isolated_cpus, allow_reclaim
         )
 
         if len(allocatable_cpus) < num_of_cores:
             return "", to_ranges(sorted(rejected_cpus))
 
-        cores_to_allocate = self._select_numa_cpus_smt_aware(allocatable_cpus, num_of_cores)
+        cores_to_allocate = self._select_service_numa_cpus(
+            service_name, allocatable_cpus, num_of_cores
+        )
 
         prev_alloc_str = self._allocations.get(service_name, "")
         prev_in_node = get_cpus_in_numa_node(numa_node, prev_alloc_str)
@@ -331,6 +353,22 @@ class AllocationsDB:
             )
         self._persist()
         return allocated_cores_str, ""
+
+    def _select_service_numa_cpus(
+        self, service_name: str, candidates: Set[int], count: int
+    ) -> set[int]:
+        """Keep eligible CPUs already held by the service stable across reruns.
+
+        Same count retains the set, a smaller count selects a subset of it and a
+        larger count keeps it and adds new CPUs.
+        """
+        existing = self._get_service_allocation_set(service_name) & candidates
+        if len(existing) >= count:
+            if len(existing) == count:
+                return existing
+            return self._select_numa_cpus_smt_aware(existing, count)
+        extra = self._select_numa_cpus_smt_aware(candidates - existing, count - len(existing))
+        return existing | extra
 
     def _select_numa_cpus_smt_aware(self, candidate_cpus: Set[int], num_of_cores: int) -> set[int]:
         """Select exactly num_of_cores from candidates, preferring pairs then singles."""
@@ -524,7 +562,7 @@ class AllocationsDB:
         self._load_from_store()
         total_available = len(self._parse_cpu_ranges(total_cpus))
         total_allocated = len(self._allocated_cpus)
-        remaining_available = total_available - total_allocated
+        remaining_available = len(self._parse_cpu_ranges(total_cpus) - self._allocated_cpus)
 
         return {
             "total_available_cpus": total_available,

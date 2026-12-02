@@ -25,11 +25,13 @@ def get_isolated_cpus() -> str:
         with open(ISOLATED_CPUS_PATH, "r") as f:
             value = f.read().strip()
             if value:
+                parse_cpu_ranges(value)
                 logging.info(f"Found isolated CPUs: {value}")
                 return value
         logging.info("No Isolated CPUs configured")
     except Exception as e:
         logging.error(f"Failed to get CPU information: {e}")
+        raise
     return ""
 
 
