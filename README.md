@@ -50,10 +50,13 @@ The NUMA-aware allocation action allows services to request a specific number of
 
 - **NUMA Locality**: Cores are allocated from the specified NUMA node to ensure optimal memory access patterns.
 - **Legacy Reallocation**: Legacy NUMA requests may reclaim non-explicit legacy allocations from other services in the same pool. Non-preemptive requests never reclaim foreign claims, and protected claims cannot be reclaimed by any requester.
+- **Non-reclaiming mode**: Set `allow_reclaim: false` on `allocate_numa_cores` to exclude all other services' allocations. The default remains `true` for compatibility. Reclaiming changes EPA records, not running VM affinity; clients must coordinate workloads before using it.
+- **Stable reruns**: Eligible CPUs already held by the service in the node are retained. A same-count rerun keeps the set, a smaller count keeps a subset, and a larger count keeps the set and adds CPUs. Count-only requests do not provide exact-set rollback.
 - **Atomic Exact-Count**: If fewer than the requested number of cores are available in the NUMA node, the request fails with an error; no partial allocation occurs.
 - **Protection**: Explicit NUMA allocations remain protected from other services. Non-preemptive policy additionally protects ordinary/percentage claims.
 - **Per-NUMA override/append semantics**: If the same service requests the same NUMA node again, it overrides previous cores from that node. If it requests a different NUMA node, the new cores are appended so the service may hold allocations across multiple NUMA nodes.
 - **Per-NUMA deallocation**: Sending `num_of_cores = -1` for a node deallocates any existing cores for that service in that node. `num_of_cores = 0` is invalid for NUMA.
+- **Stale allocation cleanup**: `list_allocations` retains records even with an empty isolated CPU pool. If a NUMA node no longer exists, use `allocate_cores` with `num_of_cores: -1` to release all CPU allocations for that service without needing the old topology. Other services are unaffected. On inventory read failure, service-wide release and per-node release (`allocate_numa_cores` with `num_of_cores: -1`, which still requires readable NUMA topology) succeed with zero capacity statistics and a logged warning. Because stale records are counted, `total_allocated_cpus` may exceed `total_available_cpus`.
  - **SMT/Hyperthreading-aware allocation**: Within the requested NUMA node, allocation prefers full physical cores (both hyperthreads) when available, and then fills any remainder with single logical CPUs from other cores.
 
 ### Planned Features
@@ -527,6 +530,15 @@ Get NUMA hugepage information (with EPA-tracked overlay), keyed by node name wit
 #### 6. Allocate Hugepages (`allocate_hugepages`)
 
 Record hugepage allocation request (tracking-only) for a specific NUMA node and size:
+
+These records do not physically reserve kernel pages or prevent guest memory
+consumption. Reported free capacity overlays recorded reservations with total
+kernel usage, without per-consumer ownership information. Clients must coordinate
+OVS and guest memory use; this API does not guarantee physical exclusivity.
+CPU and hugepage calls are separate operations, not a transactional resource bundle.
+Inventory and state persistence errors are reported as failures rather than zero
+capacity or successful reservations. Failed writes reload stored allocation state;
+clients should query state before retrying an operation with an uncertain result.
 
 ```json
 {
