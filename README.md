@@ -50,10 +50,13 @@ The NUMA-aware allocation action allows services to request a specific number of
 
 - **NUMA Locality**: Cores are allocated from the specified NUMA node to ensure optimal memory access patterns.
 - **Legacy Reallocation**: Legacy NUMA requests may reclaim non-explicit legacy allocations from other services in the same pool. Non-preemptive requests never reclaim foreign claims, and protected claims cannot be reclaimed by any requester.
+- **Non-reclaiming mode**: Before relying on `allow_reclaim: false`, require `reclaim-control` in the `list_allocations` response's `supported_cpu_features`. Older daemons ignore unknown request fields, so sending `allow_reclaim: false` to one of them is silently accepted and ineffective: the daemon reclaims another service's non-explicit CPUs exactly as if the field had not been sent at all. Checking the feature flag first is the only safe way to detect that; the request field alone does not prove the daemon honors it. Once confirmed, set `allow_reclaim: false` on `allocate_numa_cores` to exclude all other services' allocations. The default remains `true` for compatibility. Reclaiming changes EPA records, not running VM affinity; clients must coordinate workloads before using it.
+- **Stable reruns**: A same-count rerun keeps the exact CPU set already held by the service in the node, regardless of preemption policy or `allow_reclaim`, as long as those CPUs are still eligible; nothing is reclaimed since they are already owned by the requester. With `single_l3` placement this still requires the existing claim to already fit in one L3 group. When resizing to a different count, claims with `preemption_policy: "non-preemptive"`, `allow_reclaim: false`, or `"placement": "legacy"` (or when L3 topology is unavailable) retain existing CPUs in place: a smaller count keeps a subset of the existing set, and a larger count keeps the existing set and adds CPUs, using unallocated CPUs before reclaiming any shortfall. Under L3 placement (`fewest_l3` or `single_l3`), a resize of a default legacy claim (`allow_reclaim: true`) does not retain the old set and may relocate into a different L3 group, preferring an unclaimed group that fits the new count over reclaiming a neighbor's non-explicit allocation. Count-only requests do not provide exact-set rollback.
 - **Atomic Exact-Count**: If fewer than the requested number of cores are available in the NUMA node, the request fails with an error; no partial allocation occurs.
 - **Protection**: Explicit NUMA allocations remain protected from other services. Non-preemptive policy additionally protects ordinary/percentage claims.
 - **Per-NUMA override/append semantics**: If the same service requests the same NUMA node again, it overrides previous cores from that node. If it requests a different NUMA node, the new cores are appended so the service may hold allocations across multiple NUMA nodes.
 - **Per-NUMA deallocation**: Sending `num_of_cores = -1` for a node deallocates any existing cores for that service in that node. `num_of_cores = 0` is invalid for NUMA.
+- **Stale allocation cleanup**: `list_allocations` retains records even with an empty isolated CPU pool. If a NUMA node no longer exists, use `allocate_cores` with `num_of_cores: -1` to release all CPU allocations for that service without needing the old topology. Other services are unaffected. On inventory read failure, service-wide release and per-node release (`allocate_numa_cores` with `num_of_cores: -1`, which still requires readable NUMA topology) succeed with zero capacity statistics and a logged warning. Because stale records are counted, `total_allocated_cpus` may exceed `total_available_cpus`.
  - **SMT/Hyperthreading-aware allocation**: Within the requested NUMA node, allocation prefers full physical cores (both hyperthreads) when available, and then fills any remainder with single logical CPUs from other cores.
 
 ### Planned Features
@@ -187,12 +190,24 @@ mode. Older daemons can silently ignore the field.
   the selected node only. Percentage requests must omit `placement` entirely,
   including when its value would be `null`. A placement mode on a default-size
   request returns `placement_not_supported`. Count and NUMA releases ignore placement.
-- On a non-preemptive resize, retained CPUs stay in place. A `fewest_l3` shrink
-  uses the fewest caches and prefers keeping more SMT pairs among placements
-  that use that many caches. Strict placement returns `l3_growth_would_spill` if an
-  existing group cannot accommodate growth and `l3_claim_spans_groups` if the
-  current claim already spans groups. These errors leave claims intact.
-  Placement applies per request. Send `single_l3` again for a strict resize.
+- A same-count request always keeps its exact existing CPU set in place,
+  regardless of preemption policy, as long as those CPUs remain eligible and
+  (for `single_l3`) already fit in one group; nothing is reclaimed in that
+  case. On a non-preemptive resize (or any resize allocated with
+  `allow_reclaim: false`), retained CPUs also stay in place while the claim
+  grows or shrinks. A `fewest_l3` shrink uses the fewest caches and prefers
+  keeping more SMT pairs among placements that use that many caches. For a
+  non-preemptive claim (or one protected by `allow_reclaim: false`), strict
+  (`single_l3`) placement returns `l3_growth_would_spill` if an existing group
+  cannot accommodate growth, and `l3_claim_spans_groups` if the current claim
+  already spans groups and the requested count does not fit in any single
+  owned group; these errors leave claims intact. A legacy claim (the default
+  policy, without `allow_reclaim: false`) is **not** protected by either
+  error: a resize to a different count is not retained at all and may silently
+  relocate into a different group, preferring an entirely unclaimed L3 group
+  that fits the new count over reclaiming a neighbor's non-explicit allocation
+  and reclaiming only the shortfall if needed to fit. Placement applies per
+  request. Send `single_l3` again for a strict resize.
 
 Allocation responses include `l3_groups`, an array of CPU range strings, one
 per shared L3 cache involved in the claim. A `null` value
@@ -527,6 +542,15 @@ Get NUMA hugepage information (with EPA-tracked overlay), keyed by node name wit
 #### 6. Allocate Hugepages (`allocate_hugepages`)
 
 Record hugepage allocation request (tracking-only) for a specific NUMA node and size:
+
+These records do not physically reserve kernel pages or prevent guest memory
+consumption. Reported free capacity overlays recorded reservations with total
+kernel usage, without per-consumer ownership information. Clients must coordinate
+OVS and guest memory use; this API does not guarantee physical exclusivity.
+CPU and hugepage calls are separate operations, not a transactional resource bundle.
+Inventory and state persistence errors are reported as failures rather than zero
+capacity or successful reservations. Failed writes reload stored allocation state;
+clients should query state before retrying an operation with an uncertain result.
 
 ```json
 {

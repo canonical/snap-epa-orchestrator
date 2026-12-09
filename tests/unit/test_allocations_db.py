@@ -281,6 +281,54 @@ def test_overlap_failure_preserves_prior_allocation(numa_db):
     assert numa_db._snapshot() == before
 
 
+def test_rejected_request_is_not_logged_as_a_persistence_failure(numa_db, caplog):
+    """A callback rejection (no write attempted) must not read as a storage failure."""
+    numa_db.allocate_cores("a", "0", PROTECTED)
+    numa_db.allocate_cores("b", "1")
+    caplog.clear()
+    with pytest.raises(ValueError, match="already allocated"):
+        numa_db.allocate_cores("a", "0-1")
+    assert "CPU allocation transaction failed" in caplog.text
+    assert "Failed to persist allocations state" not in caplog.text
+
+
+def test_write_failure_is_logged_as_a_persistence_failure(numa_db, monkeypatch, caplog):
+    """A genuine storage failure keeps its own message and reloads observed state."""
+    numa_db.allocate_cores("a", "0", PROTECTED)
+    before = numa_db._snapshot()
+
+    def fail(section, update):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(numa_db._state_store, "transaction_section", fail)
+    caplog.clear()
+    with pytest.raises(OSError, match="disk full"):
+        numa_db.allocate_cores("b", "1")
+    assert "Failed to persist allocations state" in caplog.text
+    assert "CPU allocation transaction failed" not in caplog.text
+    assert numa_db._snapshot() == before
+
+
+def test_unexpected_callback_error_is_not_logged_as_a_mere_rejection(numa_db, caplog):
+    """A non-ValueError bug in the callback must surface as a genuine failure.
+
+    Only ValueError (and its PlacementError subclass) are the deliberate
+    rejection types this module raises; anything else reaching the
+    transaction callback is an unexpected bug and must be logged at ERROR
+    with a traceback, not indistinguishable from an ordinary rejected
+    request logged at WARNING.
+    """
+
+    def buggy(candidate):
+        raise KeyError("unexpected")
+
+    caplog.clear()
+    with pytest.raises(KeyError, match="unexpected"):
+        numa_db.transaction(buggy)
+    assert "Failed to persist allocations state" in caplog.text
+    assert "CPU allocation transaction failed" not in caplog.text
+
+
 @pytest.mark.parametrize("numa", [False, True])
 def test_offline_claims_require_explicit_release(numa_db, monkeypatch, numa):
     """Unavailable own CPUs remain owned until an explicit release, not implicit resize."""

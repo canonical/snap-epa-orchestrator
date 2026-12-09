@@ -49,7 +49,11 @@ def test_protected_ordinary_pool_conflict_restart_and_release(configured, action
     """Every API protects ordinary pool claims across a new DB/provider and legacy conflict."""
     listing = api(configured)
     assert listing["cpu_pool"]["source"] == "configured"
-    assert listing["supported_cpu_features"] == ["non-preemptive-allocations", "cpu-pools"]
+    assert listing["supported_cpu_features"] == [
+        "non-preemptive-allocations",
+        "cpu-pools",
+        "reclaim-control",
+    ]
     granted = api(configured, action, preemption_policy=POLICY, **params)
     assert granted[field] == "2-5"
     assert granted["preemption_policy"] == POLICY

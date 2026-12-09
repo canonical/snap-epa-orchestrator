@@ -42,6 +42,23 @@ P = ParamSpec("P")
 T = TypeVar("T")
 
 
+class _OperationRejected(Exception):
+    """Internal marker: the transaction callback rejected the request before any write.
+
+    Wraps only ValueError (including its PlacementError subclass), the
+    exception types this module's validation code raises deliberately for
+    expected rejections such as overlapping CPUs or an invalid placement. An
+    unexpected exception of any other type is never wrapped here: it
+    propagates to AllocationsDB.transaction's genuine storage-failure handler
+    so it is logged at ERROR with a traceback, instead of being
+    indistinguishable from an ordinary rejected request.
+    """
+
+    def __init__(self, original: Exception) -> None:
+        super().__init__(str(original))
+        self.original = original
+
+
 def _mutating(
     method: Callable[Concatenate["AllocationsDB", P], T],
 ) -> Callable[Concatenate["AllocationsDB", P], T]:
@@ -68,7 +85,12 @@ class AllocationsDB:
         self._explicitly_allocated_cpus: Set[int] = set()
         logging.info("Allocations database initialized")
         self._state_store: StateStore = StateStore()
-        self._load_from_store()
+        try:
+            self._load_from_store()
+        except StateCorruptionError:
+            raise
+        except Exception as error:
+            logging.error(f"Failed to read allocations state at startup: {error}")
 
     def transaction(self, operation: Callable[["AllocationsDB"], T]) -> T:
         """Apply an operation to a private fresh snapshot, publishing only after commit."""
@@ -80,14 +102,36 @@ class AllocationsDB:
 
         def update(data: Dict[str, Any]) -> tuple[Dict[str, Any], T]:
             candidate._load_snapshot(data)
-            result = operation(candidate)
+            try:
+                result = operation(candidate)
+            except ValueError as error:
+                # Tag the callback's own rejection (e.g. overlapping CPUs, an
+                # invalid placement, or a pool/policy conflict) so it is never
+                # misreported as a storage failure below: no write is attempted
+                # for a candidate that fails validation. ValueError (and its
+                # PlacementError subclass) are the only exception types this
+                # module's validation code raises deliberately; anything else
+                # is an unexpected bug and must propagate to the genuine
+                # storage-failure handler below so it is logged at ERROR with
+                # a traceback instead of being indistinguishable from an
+                # ordinary rejected request.
+                raise _OperationRejected(error) from error
             return candidate._snapshot(), result
 
         try:
             result = self._state_store.transaction_section("allocations_db", update)
-        except Exception:
+        except _OperationRejected as rejected:
+            logging.warning(f"CPU allocation transaction failed: {rejected.original}")
+            raise rejected.original from None
+        except Exception as error:
+            logging.error(f"Failed to persist allocations state: {error}", exc_info=True)
             # A failed rename durability check may already have installed new claims.
-            self._load_from_store()
+            try:
+                self._load_from_store()
+            except Exception as reload_error:
+                logging.error(
+                    f"Failed to reload allocations state after write failure: {reload_error}"
+                )
             raise
         self._load_snapshot(candidate._snapshot())
         return result
@@ -388,7 +432,7 @@ class AllocationsDB:
         own = self._get_service_allocation_set(service_name) & candidates
         if count <= len(own):
             return self._shrink_claim(own, count)
-        return own | self._select_numa_cpus_smt_aware(candidates - own, count - len(own))
+        return own | self._select_with_reclamation(candidates - own, own, count - len(own))
 
     def _shrink_claim(self, own: set[int], count: int) -> set[int]:
         if count == len(own):
@@ -396,6 +440,11 @@ class AllocationsDB:
         if count == 1:
             return {min(own)}
         return self._select_numa_cpus_smt_aware(own, count)
+
+    def _l3_groups(self, candidates: set[int], topology: L3Topology) -> list[set[int]]:
+        """Intersect topology groups with eligible candidates, dropping empty ones."""
+        groups = [candidates.intersection(group) for group in topology.groups]
+        return [group for group in groups if group]
 
     def _select_l3_cpus(
         self,
@@ -407,14 +456,23 @@ class AllocationsDB:
     ) -> set[int]:
         """Place an exact claim, preserving protected CPUs before considering new groups."""
         mode, topology = placement
+        groups = self._l3_groups(candidates, topology)
+        if count == len(own) and own <= candidates:
+            current_groups = [group for group in groups if group & own]
+            if mode != CpuPlacement.SINGLE_L3 or len(current_groups) <= 1:
+                # A same-count rerun keeps exact CPU identities instead of
+                # repacking into a newly freed (e.g. lower-numbered) group:
+                # nothing is reclaimed, since these CPUs are already owned by
+                # this service, and single_l3 placement still holds as long as
+                # the existing claim already fits in one L3 group.
+                return own
         retained = own if policy == PreemptionPolicy.NON_PREEMPTIVE else set()
         shrinking = mode == CpuPlacement.FEWEST_L3 and count < len(retained)
         if shrinking:
             # A shrink can drop entire groups using only CPUs already owned.
             candidates = retained
             retained = set()
-        groups = [candidates.intersection(group) for group in topology.groups]
-        groups = [group for group in groups if group]
+            groups = self._l3_groups(candidates, topology)
         current = [group for group in groups if group & retained]
         if mode == CpuPlacement.SINGLE_L3:
             return self._select_single_l3(groups, current, retained, own, count)
@@ -458,6 +516,11 @@ class AllocationsDB:
                 "l3_claim_spans_groups", "Existing claim spans L3 groups. Release it first."
             )
         if current:
+            # count == len(retained) is already handled by the same-count
+            # short-circuit in _select_l3_cpus before this is reached; this
+            # remains a genuine shrink (count < len(retained)) in practice,
+            # kept as <= defensively in case a future caller invokes this
+            # directly without going through that short-circuit.
             if count <= len(retained):
                 return self._shrink_claim(retained, count)
             if count > len(current[0]):
@@ -466,8 +529,8 @@ class AllocationsDB:
                     f"Existing L3 group can hold only {len(current[0])} eligible CPUs "
                     f"for this claim, but {count} were requested",
                 )
-            return retained | self._select_numa_cpus_smt_aware(
-                current[0] - retained, count - len(retained)
+            return retained | self._select_with_reclamation(
+                current[0] - retained, own, count - len(retained)
             )
 
         group = choose_group(groups, count, own | (set().union(*groups) - self._allocated_cpus))
@@ -487,6 +550,11 @@ class AllocationsDB:
         own: set[int],
         count: int,
     ) -> set[int]:
+        # count == len(retained) is already handled by the same-count
+        # short-circuit in _select_l3_cpus before this is reached; this
+        # remains a genuine shrink (count < len(retained)) in practice, kept
+        # as <= defensively in case a future caller invokes this directly
+        # without going through that short-circuit.
         if count <= len(retained):
             return self._shrink_claim(retained, count)
 
@@ -501,7 +569,7 @@ class AllocationsDB:
         room = set().union(*current) - retained
         needed = count - len(retained)
         if needed <= len(room):
-            return retained | self._select_numa_cpus_smt_aware(room, needed)
+            return retained | self._select_with_reclamation(room, own, needed)
         selected = retained | room
         # Only a request scoped to one NUMA node can see another claim's reclaimable CPUs.
         numa_without_reclamation = (
@@ -560,8 +628,9 @@ class AllocationsDB:
         eligible_cpus: AbstractSet[int],
         preemption_policy: Optional[PreemptionPolicy] = None,
         pool: CpuPoolName = CpuPoolName.ISOLATED,
+        allow_reclaim: bool = True,
     ) -> Tuple[Set[int], Set[int]]:
-        """Exclude foreign claims according to both requester and owner policy."""
+        """Exclude foreign claims according to requester/owner policy and allow_reclaim."""
         policy = self._effective_policy(service_name, preemption_policy)
         numa_cpus = get_cpus_in_numa_node(numa_node, to_ranges(sorted(eligible_cpus)))
         unavailable: set[int] = set()
@@ -571,6 +640,7 @@ class AllocationsDB:
             if (
                 self._service_pool(owner) != pool
                 or policy == PreemptionPolicy.NON_PREEMPTIVE
+                or not allow_reclaim
                 or self._effective_policy(owner) == PreemptionPolicy.NON_PREEMPTIVE
             ):
                 unavailable.update(self._get_service_allocation_set(owner))
@@ -650,6 +720,7 @@ class AllocationsDB:
         eligible_cpus: AbstractSet[int],
         check_online: Callable[[AbstractSet[int]], None],
         placement: Optional[tuple[CpuPlacement, L3Topology]] = None,
+        allow_reclaim: bool = True,
     ) -> Tuple[str, str]:
         """Select exactly the requested node capacity, or release that owner's node claims."""
         self.ensure_service_pool(service_name, pool)
@@ -664,18 +735,35 @@ class AllocationsDB:
         policy = self._effective_policy(service_name, preemption_policy)
         self._check_offline_claims(service_name, eligible_cpus)
         candidates, rejected = self._get_allocatable_numa_cpus(
-            service_name, numa_node, eligible_cpus, policy, pool
+            service_name, numa_node, eligible_cpus, policy, pool, allow_reclaim
         )
         strict = placement is not None and placement[0] == CpuPlacement.SINGLE_L3
         if len(candidates) < num_of_cores and not strict:
             return "", to_ranges(sorted(rejected))
         if placement is not None:
             own = self._get_service_allocation_set(service_name) & candidates
-            selected = self._select_l3_cpus(placement, candidates, own, num_of_cores, policy)
-        elif policy == PreemptionPolicy.NON_PREEMPTIVE:
-            selected = self._select_stable(service_name, candidates, num_of_cores)
+            # Use the real effective policy by default: only a NON_PREEMPTIVE
+            # owner's CPUs are retained. Hardcoding NON_PREEMPTIVE unconditionally
+            # would force every placement request to protect its existing claim,
+            # spuriously blocking shrinks that fit in one owned L3 group and
+            # reclaiming a neighbor instead of an entirely free group when
+            # growing an ordinary (legacy) claim.
+            #
+            # allow_reclaim=False is the one case where retaining the caller's
+            # own CPUs is both required and safe to force regardless of policy:
+            # _get_allocatable_numa_cpus already excluded every other service's
+            # CPUs from "candidates" above when allow_reclaim is False, so there
+            # is no foreign CPU left for "retained" to inadvertently protect
+            # reclamation *from*; forcing it here only keeps this service's own
+            # identity stable (e.g. OVS pmd/lcore masks) across reruns where
+            # unrelated services' claims change, without touching anyone else's.
+            retained_policy = PreemptionPolicy.NON_PREEMPTIVE if not allow_reclaim else policy
+            selected = self._select_l3_cpus(
+                placement, candidates, own, num_of_cores, retained_policy
+            )
         else:
-            selected = self._select_numa_cpus_smt_aware(candidates, num_of_cores)
+            # Keep eligible CPUs already held by the service stable across reruns.
+            selected = self._select_stable(service_name, candidates, num_of_cores)
         self._validate_selection(selected, candidates, num_of_cores)
         self._apply_numa_explicit_allocation(
             service_name,

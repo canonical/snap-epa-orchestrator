@@ -11,7 +11,7 @@ from epa_orchestrator.schemas import (
     NodeHugepageAllocation,
     ServiceHugepageAllocations,
 )
-from epa_orchestrator.state_store import StateStore
+from epa_orchestrator.state_store import StateCorruptionError, StateStore
 
 # Structure: service_name -> list of {"node_id": int, "size_kb": int, "count": int}
 HugepageAllocations = Dict[str, List[Dict[str, int]]]
@@ -60,17 +60,27 @@ def _transaction(operation: Callable[[HugepageAllocations], T]) -> T:
 
     try:
         result = _store.transaction_section("hugepages_db", update)
-    except Exception:
+    except Exception as error:
+        logging.error(f"Failed to persist hugepages state: {error}")
         # Replacement may have happened even if its durability check failed.
-        _load_from_store()
+        try:
+            _load_from_store()
+        except Exception as reload_error:
+            logging.error(f"Failed to reload hugepages state after write failure: {reload_error}")
         raise
     _allocations.clear()
     _allocations.update(candidate)
     return result
 
 
-# Load persisted state at import time
-_load_from_store()
+# Load persisted state at import time. A read failure must not prevent the
+# daemon from starting; every accessor reloads state and reports the error.
+try:
+    _load_from_store()
+except StateCorruptionError:
+    raise
+except Exception as e:
+    logging.error(f"Failed to read hugepages state at startup: {e}")
 
 
 def upsert_allocation(service_name: str, node_id: int, size_kb: int, count: int) -> None:

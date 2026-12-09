@@ -24,22 +24,25 @@ class HugepageStats(TypedDict):
 
 
 def _list_node_dirs() -> List[str]:
-    """List available NUMA node directories."""
-    if not os.path.exists(NODES_BASE_PATH):
-        return []
+    """List available NUMA node directories.
+
+    A missing node directory means the kernel exposes no NUMA topology; other
+    read errors are propagated.
+    """
     try:
-        return [d for d in os.listdir(NODES_BASE_PATH) if d.startswith("node") and d[4:].isdigit()]
-    except Exception:
+        entries = os.listdir(NODES_BASE_PATH)
+    except FileNotFoundError:
         return []
+    return [d for d in entries if d.startswith("node") and d[4:].isdigit()]
 
 
 def _read_hugepage_count(file_path: str) -> int:
     """Read hugepage count from a file."""
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            return int(f.read().strip())
-    except Exception:
-        return 0
+    with open(file_path, "r", encoding="utf-8") as f:
+        value = int(f.read().strip())
+    if value < 0:
+        raise ValueError(f"Negative hugepage count in {file_path}")
+    return value
 
 
 def _process_hugepage_entry(entry_path: str) -> Optional[HugepageStats]:
@@ -51,11 +54,8 @@ def _process_hugepage_entry(entry_path: str) -> Optional[HugepageStats]:
     free_path = os.path.join(entry_path, "free_hugepages")
     surplus_path = os.path.join(entry_path, "surplus_hugepages")
 
-    if not os.path.exists(nr_path):
-        return None
-
     total = _read_hugepage_count(nr_path)
-    free = _read_hugepage_count(free_path) if os.path.exists(free_path) else 0
+    free = _read_hugepage_count(free_path)
     surplus = _read_hugepage_count(surplus_path) if os.path.exists(surplus_path) else 0
     used = max(total - free, 0)
 
@@ -81,6 +81,7 @@ def _get_node_hugepage_sizes(hugepages_dir: str) -> Dict[str, HugepageStats]:
             f"Unexpected error while reading hugepages directory {hugepages_dir}: {e}",
             exc_info=True,
         )
+        raise
     return sizes
 
 
